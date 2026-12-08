@@ -17,6 +17,7 @@ from collections import defaultdict
 from importlib import resources
 from pathlib import Path
 
+from .labels import DEFAULT_TYPE_NAMES, parse_level_names
 from .project import Project
 from .session import Session
 
@@ -34,14 +35,10 @@ def _num(oid: str) -> tuple:
     return (head, int(n)) if n.isdigit() else (oid, 0)
 
 
-TYPE_NAMES = {   # display names; any other type is shown by its own name
-    "concept": ("1st-order concept", "1st-order concepts"), "theme": ("2nd-order theme", "2nd-order themes"),
-    "dimension": ("aggregate dimension", "aggregate dimensions"),
-    "segment": ("coded segment", "coded segments"), "content-category": ("category", "categories"),
-}
+TYPE_NAMES = DEFAULT_TYPE_NAMES
 
 
-def collect(p: Project, run: str) -> dict:
+def collect(p: Project, run: str, paper_terms: bool = False, level_names: str | dict | None = None) -> dict:
     s = Session(p, run, "reviewer:site")
     r, m = s.run, s.m
     srcs = {sid: p.ledger.source(sid, v) for sid, v in r["config"]["sources"].items()}
@@ -68,7 +65,8 @@ def collect(p: Project, run: str) -> dict:
     for e in ev:
         src = srcs[e["sid"]]
         objects[e["i"]]["quotes"].append({"id": e["qid"], "source": e["sid"], "unit": e["u"], "start": int(e["a"]), "end": int(e["b"]),
-                                          "text": src["text"][int(e["a"]):int(e["b"])], "reason": e["r"]})
+                                          "text": src["text"][int(e["a"]):int(e["b"])], "reason": e["r"],
+                                          "source_type": src["meta"].get("source_type", "interview")})
     for o in objects.values():
         if o["type"] == code_t:
             o["quotes"].sort(key=lambda q: (q["source"], q["start"]))
@@ -164,17 +162,20 @@ def collect(p: Project, run: str) -> dict:
         except Exception:
             pass
 
+    cfg_labels = p.config.get("labels") or None
+    lbls = parse_level_names(level_names or cfg_labels, levels, paper_terms=paper_terms or bool(p.cfg("labels", "paper_terms", False)))
     return {
         "run": {"id": run, "parent": r["parent"], "fork_at": r["fork_at"], "created": r["created"], "status": r["status"],
                 "method": r["method"], "method_hash": r["method_hash"], "stage": s.stage(), "note": r["config"].get("note")},
         "intent": r["intent"],
-        "sources": [{"id": sid, "title": src["title"], "chars": len(src["text"]), "text": src["text"],
+        "sources": [{"id": sid, "title": src["title"], "source_type": src["meta"].get("source_type", "interview"),
+                     "chars": len(src["text"]), "text": src["text"],
                      "turns": [{"start": u["start"], "end": u["end"], "role": u["role"], "speaker": u["speaker"]}
                                for u in src["units"] if u["kind"] == "turn"],
                      "segments": sum(1 for u in src["units"] if u["kind"] == "segment")} for sid, src in sorted(srcs.items())],
         "project": p.cfg("project", "name", p.root.name),
         "method": {"name": m.name, "title": m.title, "code_type": code_t,
-                   "levels": [{"type": x, "name": TYPE_NAMES.get(x, (x, x + "s"))[0], "plural": TYPE_NAMES.get(x, (x, x + "s"))[1]}
+                   "levels": [{"type": x, "name": lbls.get(x, (x, x + "s"))[0], "plural": lbls.get(x, (x, x + "s"))[1]}
                               for x in levels]},
         "objects": sorted(objects.values(), key=lambda o: (o["level"], _num(o["id"]))),
         "memos": sorted(memos.values(), key=lambda x: _num(x["id"])),
@@ -222,8 +223,9 @@ def redact(data: dict, names: list[str]) -> dict:
     return walk(data)
 
 
-def build(p: Project, run: str, keep_names: bool = False) -> str:
-    data = collect(p, run)
+def build(p: Project, run: str, keep_names: bool = False, paper_terms: bool = False,
+          level_names: str | dict | None = None) -> str:
+    data = collect(p, run, paper_terms=paper_terms, level_names=level_names)
     if not keep_names:
         data = redact(data, names_in(p, run))
     tpl = resources.files("qls").joinpath("site_template.html").read_text(encoding="utf-8")
@@ -231,8 +233,9 @@ def build(p: Project, run: str, keep_names: bool = False) -> str:
     return tpl.replace("__TITLE__", f"Gioia run {run}").replace("/*__DATA__*/null", blob)
 
 
-def write(p: Project, run: str, out: str | Path, keep_names: bool = False) -> Path:
+def write(p: Project, run: str, out: str | Path, keep_names: bool = False, paper_terms: bool = False,
+          level_names: str | dict | None = None) -> Path:
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(build(p, run, keep_names), encoding="utf-8")
+    out.write_text(build(p, run, keep_names, paper_terms=paper_terms, level_names=level_names), encoding="utf-8")
     return out

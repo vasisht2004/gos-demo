@@ -47,8 +47,79 @@ def render(template: str, sources: list[str]) -> str:
     return template.replace("{sources}", ", ".join(sources)).replace("{source}", sources[0] if sources else "")
 
 
+def _run_local_session(p: Project, run: str, sid: str, actor: str, task: str, prompt: str,
+                       model: str, base_url: str, env_srv: dict, log: Path, max_turns: int = 40) -> tuple[int, str, dict]:
+    """Run one session against an OpenAI-compatible local LLM endpoint (Ollama, vLLM, LM Studio) over MCP."""
+    import asyncio
+    import time
+    import urllib.request
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    url = base_url.rstrip("/") + "/chat/completions"
+    t0 = time.monotonic()
+
+    async def _loop():
+        srv = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "qls", "mcp", "--project", str(p.root), "--run", run, "--actor", actor],
+            env={**os.environ, **env_srv},
+        )
+        async with stdio_client(srv) as (read, write):
+            async with ClientSession(read, write) as mcp_sess:
+                await mcp_sess.initialize()
+                tools_resp = await mcp_sess.list_tools()
+                oai_tools = [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description or t.name,
+                            "parameters": t.inputSchema or {"type": "object", "properties": {}},
+                        },
+                    }
+                    for t in tools_resp.tools
+                ]
+                messages: list[dict] = [{"role": "user", "content": prompt}]
+                turns = 0
+                final_text = ""
+                with open(log, "w", encoding="utf-8") as f:
+                    for turns in range(1, max_turns + 1):
+                        payload = json.dumps({"model": model, "messages": messages, "tools": oai_tools}).encode("utf-8")
+                        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+                        with urllib.request.urlopen(req, timeout=300) as resp:
+                            body = json.loads(resp.read().decode("utf-8"))
+                        f.write(json.dumps({"type": "assistant", "turn": turns, "response": body}) + "\n")
+                        msg = body["choices"][0]["message"]
+                        messages.append(msg)
+                        tcalls = msg.get("tool_calls") or []
+                        if not tcalls:
+                            final_text = msg.get("content") or ""
+                            break
+                        for tc in tcalls:
+                            fn_name = tc["function"]["name"]
+                            raw_args = tc["function"].get("arguments") or "{}"
+                            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                            res = await mcp_sess.call_tool(fn_name, args)
+                            out_txt = "\n".join(getattr(c, "text", str(c)) for c in res.content)
+                            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_txt})
+                            f.write(json.dumps({"type": "tool_result", "tool": fn_name, "output": out_txt}) + "\n")
+                return turns, final_text
+
+    try:
+        turns, final_text = asyncio.run(_loop())
+        res = {"subtype": "success", "is_error": False, "num_turns": turns,
+               "duration_ms": int((time.monotonic() - t0) * 1000), "total_cost_usd": 0.0, "result": final_text}
+        return 0, model, res
+    except Exception as exc:
+        res = {"subtype": "error", "is_error": True, "num_turns": 0,
+               "duration_ms": int((time.monotonic() - t0) * 1000), "total_cost_usd": 0.0, "result": str(exc)}
+        return 1, model, res
+
+
 def run_session(p: Project, run: str, task: str, sources: list[str] | None = None, actor: str = "agent:scholar-1",
-                model: str = "opus", web: bool = False, timeout: int = 4 * 3600) -> dict:
+                model: str = "opus", web: bool = False, timeout: int = 4 * 3600,
+                harness: str = HARNESS, base_url: str | None = None) -> dict:
     """Run one agent session to completion. Returns the session record."""
     s = Session(p, run, "reviewer:launcher")
     if task not in s.m.tasks:
@@ -61,12 +132,20 @@ def run_session(p: Project, run: str, task: str, sources: list[str] | None = Non
     log = p.root / "logs" / run / f"{sid}.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
 
-    env_srv = {"QLS_SESSION": sid, "QLS_HARNESS": HARNESS, "QLS_TASK": task, "QLS_MODEL": model,
+    env_srv = {"QLS_SESSION": sid, "QLS_HARNESS": harness, "QLS_TASK": task, "QLS_MODEL": model,
                **{k: os.environ[k] for k in ("QLS_TYPEDB", "QLS_TYPEDB_USER", "QLS_TYPEDB_PASSWORD") if k in os.environ}}
     mcp = {"mcpServers": {"qls": {"command": sys.executable,
                                   "args": ["-m", "qls", "mcp", "--project", str(p.root), "--run", run, "--actor", actor],
                                   "env": env_srv}}}
     (work / ".mcp.json").write_text(json.dumps(mcp, indent=1))
+
+    if harness == "local":
+        endpoint = base_url or os.environ.get("QLS_LOCAL_LLM_URL") or p.cfg("agent", "base_url", "http://localhost:11434/v1")
+        config = {"base_url": endpoint, "sources": sources, "cwd": str(work), "method_hash": s.run["method_hash"]}
+        p.ledger.start_session(sid, run, actor, task, s.stage(), prompt, harness, model, config, str(log.relative_to(p.root)))
+        code, actual_model, result = _run_local_session(p, run, sid, actor, task, prompt, model, endpoint, env_srv, log)
+        p.ledger.end_session(sid, code, actual_model)
+        return {"session": sid, "task": task, "sources": sources, "exit": code, "model": actual_model, "log": str(log), **result}
 
     tools = "WebSearch,WebFetch" if web else ""
     claude = claude_binary(p)
@@ -154,7 +233,7 @@ def schedule(stage: dict) -> dict:
 
 def pipeline(p: Project, run: str, calibration: int | None = None, seed: int = 1, batch: int = 0,
              actor: str = "agent:scholar-1", policy: str = "auto:approve-all", model: str = "opus",
-             until: str | None = None, say=print) -> None:
+             until: str | None = None, say=print, harness: str = HARNESS, base_url: str | None = None) -> None:
     """Run the method's stages from wherever the run is, with the AI-only policy at every checkpoint.
     calibration: k interviews for a calibration stage (required if the method has one).
     batch: n interviews per batch in per-interview stages (0 = no batches: one review after all)."""
@@ -170,7 +249,7 @@ def pipeline(p: Project, run: str, calibration: int | None = None, seed: int = 1
 
     def session(task, srcs=None):
         say(f"[{now()}] session {task} {' '.join(srcs or [])}")
-        r = run_session(p, run, task, srcs, actor, model)
+        r = run_session(p, run, task, srcs, actor, model, harness=harness, base_url=base_url)
         say(f"[{now()}]   exit {r['exit']}, {r.get('num_turns')} turns, {round((r.get('duration_ms') or 0) / 60000)} min, "
             f"model {r.get('model')}, cost {r.get('total_cost_usd')}")
         if r["exit"] != 0 or r.get("is_error"):

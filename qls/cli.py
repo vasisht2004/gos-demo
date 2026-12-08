@@ -115,11 +115,41 @@ def cmd_doctor(a):
 
 
 def cmd_ingest(a):
+    from .anonymize import load_anon_spec
+
     p = _p(a)
+    repl, hosps = load_anon_spec(a.anon_map)
+    hosps = list(hosps) + list(a.hospital or [])
     for f in a.files:
-        r = p.ingest(f, a.id if len(a.files) == 1 else None, a.participant, a.interviewer)
-        roles = ", ".join(f"{k}={v}" for k, v in r["speakers"].items())
-        print(f"{r['id']} v{r['version']}: {r['segments']} informant segments, {r['turns']} turns ({r['parser']}); {roles}")
+        r = p.ingest(
+            f,
+            a.id if len(a.files) == 1 else None,
+            a.participant,
+            a.interviewer,
+            source_type=a.source_type,
+            anonymize=a.anonymize,
+            anon_replacements=repl,
+            anon_hospitals=hosps,
+        )
+        roles = ", ".join(f"{k}={v}" for k, v in r["speakers"].items()) or r["source_type"]
+        red = f", anonymized {r['redactions']} entities" if r.get("redactions") else ""
+        print(f"{r['id']} v{r['version']} [{r['source_type']}]: {r['segments']} segments, {r['turns']} turns ({r['parser']}; {roles}{red})")
+
+
+def cmd_anonymize(a):
+    from .anonymize import Anonymizer, load_anon_spec
+
+    repl, hosps = load_anon_spec(a.anon_map)
+    hosps = list(hosps) + list(a.hospital or [])
+    anon = Anonymizer(replacements=repl, hospitals=hosps)
+    out_dir = Path(a.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for f in a.files:
+        src = Path(f)
+        txt, used = anon.anonymize(src.read_text(encoding="utf-8", errors="replace"))
+        dst = out_dir / src.name
+        dst.write_text(txt, encoding="utf-8")
+        print(f"{src.name} -> {dst} ({len(used)} redactions)")
 
 
 def cmd_sources(a):
@@ -258,7 +288,8 @@ def cmd_stage(a):
 def cmd_agent(a):
     from .agent import run_session
 
-    _out(run_session(_p(a), a.run, a.task, a.sources, a.actor or "agent:scholar-1", a.model, a.web))
+    _out(run_session(_p(a), a.run, a.task, a.sources, a.actor or "agent:scholar-1", a.model, a.web,
+                     harness=a.harness, base_url=a.base_url))
 
 
 def cmd_pipeline(a):
@@ -267,7 +298,7 @@ def cmd_pipeline(a):
     if not a.auto:
         raise QlsError("pipeline runs every stage with the AI-only policy; pass --auto. For human review, use `qls agent` per task.")
     pipeline(_p(a), a.run, a.calibration, a.seed, a.batch, a.actor or "agent:scholar-1", model=a.model, until=a.until,
-             say=lambda m: print(m, flush=True))
+             say=lambda m: print(m, flush=True), harness=a.harness, base_url=a.base_url)
 
 
 def cmd_sessions(a):
@@ -327,16 +358,109 @@ def cmd_tools(a):
 # -- results --------------------------------------------------------------------
 
 def cmd_report(a):
+    from .exports import to_excel
     from .report import build, to_html, to_markdown
 
+    p = _p(a)
     rep = build(_s(a, a.run, "reviewer:report"))
-    txt = to_html(rep) if a.format == "html" else to_markdown(rep)
+    paper_terms = a.paper_terms or bool(p.cfg("labels", "paper_terms", False))
+    level_names = a.level_names or p.config.get("labels")
+    if a.format == "xlsx":
+        out = Path(a.output or f"reports/{a.run}.xlsx")
+        to_excel(rep, out, paper_terms=paper_terms, level_names=level_names)
+        print(f"wrote {out}")
+        return
+    txt = (to_html(rep, paper_terms=paper_terms, level_names=level_names)
+           if a.format == "html"
+           else to_markdown(rep, paper_terms=paper_terms, level_names=level_names))
     if a.output:
         Path(a.output).parent.mkdir(parents=True, exist_ok=True)
         Path(a.output).write_text(txt, encoding="utf-8")
         print(f"wrote {a.output}")
     else:
         print(txt)
+
+
+def cmd_figure(a):
+    from .exports import write_figure
+    from .report import build
+
+    p = _p(a)
+    rep = build(_s(a, a.run, "reviewer:figure"))
+    paper_terms = a.paper_terms or bool(p.cfg("labels", "paper_terms", False))
+    level_names = a.level_names or p.config.get("labels")
+    out = write_figure(rep, a.output or f"reports/{a.run}-figure.svg", paper_terms=paper_terms, level_names=level_names)
+    print(f"wrote {out}")
+
+
+def cmd_export(a):
+    from .exports import export_qdpx
+
+    p = _p(a)
+    out = export_qdpx(p, a.run, a.output or f"reports/{a.run}.qdpx",
+                      paper_terms=a.paper_terms, level_names=a.level_names or p.config.get("labels"))
+    print(f"wrote {out}")
+
+
+def cmd_multi(a):
+    from .multi import compare_runs, comparison_to_html, load_questions, run_multi
+
+    p = _p(a)
+    qs = load_questions(a.questions, a.question)
+    run_ids = run_multi(
+        p, qs, prefix=a.prefix, method=a.method, sources=a.sources,
+        execute=a.run_pipeline, calibration=a.calibration, batch=a.batch, seed=a.seed, model=a.model,
+        say=lambda m: print(m, flush=True),
+    )
+    if a.run_pipeline:
+        data = compare_runs(p, run_ids, paper_terms=a.paper_terms, level_names=a.level_names or p.config.get("labels"))
+        out = Path(a.output or f"reports/{a.prefix}-comparison.html")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(comparison_to_html(data), encoding="utf-8")
+        print(f"wrote {out}")
+
+
+def cmd_compare_runs(a):
+    from .multi import compare_runs, comparison_to_html
+
+    p = _p(a)
+    data = compare_runs(p, a.runs, paper_terms=a.paper_terms, level_names=a.level_names or p.config.get("labels"))
+    if a.json:
+        _out(data)
+        return
+    out = Path(a.output or f"reports/{'-vs-'.join(a.runs)}.html")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(comparison_to_html(data), encoding="utf-8")
+    print(f"wrote {out}")
+
+
+def cmd_probe(a):
+    from .probes import run_probes
+
+    p = _p(a)
+    res = run_probes(p, a.citation, run=a.run, model=a.model, dry_run=a.dry_run)
+    for k, path in res.items():
+        print(f"wrote {k}: {path}")
+
+
+def cmd_evaluate(a):
+    from .benchmark import benchmark_to_html, evaluate_run
+
+    res = evaluate_run(_p(a), a.run, a.gold, judge=a.judge)
+    if a.json:
+        _out(res)
+        return
+    out = Path(a.output or f"reports/{a.run}-eval.html")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(benchmark_to_html(res), encoding="utf-8")
+    print(f"wrote {out}")
+
+
+def cmd_serve(a):
+    from .web import serve
+
+    print(f"Review screen for {a.run} at http://{a.host}:{a.port}")
+    serve(_p(a), a.run, host=a.host, port=a.port, actor=a.actor)
 
 
 def cmd_compare(a):
@@ -366,7 +490,8 @@ def cmd_compare(a):
 def cmd_site(a):
     from .site import write
 
-    out = write(_p(a), a.run, a.output or f"reports/{a.run}-site.html", a.keep_names)
+    out = write(_p(a), a.run, a.output or f"reports/{a.run}-site.html", a.keep_names,
+                paper_terms=a.paper_terms, level_names=a.level_names)
     print(f"wrote {out} ({out.stat().st_size // 1024} KB)")
 
 
@@ -415,6 +540,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--id")
     sp.add_argument("--participant")
     sp.add_argument("--interviewer", action="append", help="extra interviewer speaker label")
+    sp.add_argument("--type", dest="source_type", choices=["interview", "observation"], default="interview",
+                    help="source type: interview transcript or researcher observation notes")
+    sp.add_argument("--anonymize", action="store_true", help="anonymize names/hospitals/PII locally before storing")
+    sp.add_argument("--anon-map", help="YAML/JSON file of custom replacements / hospitals / people")
+    sp.add_argument("--hospital", action="append", help="hospital/clinic name to anonymize")
+    sp = add("anonymize", cmd_anonymize, help="anonymize raw transcript files locally before ingestion")
+    sp.add_argument("files", nargs="+")
+    sp.add_argument("--anon-map", help="YAML/JSON file of custom replacements / hospitals / people")
+    sp.add_argument("--hospital", action="append", help="hospital/clinic name to anonymize")
+    sp.add_argument("-o", "--output-dir", default="anonymized", help="output directory")
     add("sources", cmd_sources, help="list sources")
 
     run = sub.add_parser("run", help="create, fork, replay, drop runs").add_subparsers(dest="sub", required=True)
@@ -474,6 +609,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--actor")
     sp.add_argument("--model", default="opus")
     sp.add_argument("--web", action="store_true", help="allow web search/fetch (off by default)")
+    sp.add_argument("--harness", choices=["claude-code", "local"], default="claude-code")
+    sp.add_argument("--base-url", help="OpenAI-compatible endpoint for --harness local (e.g. http://localhost:11434/v1)")
     sp = add("pipeline", cmd_pipeline, help="run all stages with the AI-only policy")
     sp.add_argument("run")
     sp.add_argument("--auto", action="store_true")
@@ -483,6 +620,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--until", help="stop when the run reaches this stage")
     sp.add_argument("--actor")
     sp.add_argument("--model", default="opus")
+    sp.add_argument("--harness", choices=["claude-code", "local"], default="claude-code")
+    sp.add_argument("--base-url", help="OpenAI-compatible endpoint for --harness local")
     sp = add("sessions", cmd_sessions, help="agent sessions of a run")
     sp.add_argument("run")
     sp = add("provenance", cmd_provenance, help="events with their metadata, and what agents read")
@@ -509,16 +648,67 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("report", cmd_report, help="readable report of a run")
     sp.add_argument("run")
-    sp.add_argument("--format", choices=["md", "html"], default="md")
+    sp.add_argument("--format", choices=["md", "html", "xlsx"], default="md")
     sp.add_argument("-o", "--output")
+    sp.add_argument("--paper-terms", action="store_true", help="rename levels to codes / categories / themes")
+    sp.add_argument("--level-names", help="custom level names (e.g. code,category,theme)")
+    sp = add("figure", cmd_figure, help="export Gioia data-structure diagram (.svg or .png)")
+    sp.add_argument("run")
+    sp.add_argument("-o", "--output")
+    sp.add_argument("--paper-terms", action="store_true", help="rename levels to codes / categories / themes")
+    sp.add_argument("--level-names", help="custom level names (e.g. code,category,theme)")
+    sp = add("export", cmd_export, help="export coding archive (REFI-QDA .qdpx for MAXQDA)")
+    sp.add_argument("run")
+    sp.add_argument("--format", choices=["qdpx"], default="qdpx")
+    sp.add_argument("-o", "--output")
+    sp.add_argument("--paper-terms", action="store_true")
+    sp.add_argument("--level-names")
     sp = add("compare", cmd_compare, help="agreement between two runs")
     sp.add_argument("a")
     sp.add_argument("b")
     sp.add_argument("--json", action="store_true")
+    sp = add("multi", cmd_multi, help="run one corpus across multiple research questions and compare")
+    sp.add_argument("--questions", help="YAML/JSON file with research questions")
+    sp.add_argument("--question", action="append", help="research question (repeat for multiple)")
+    sp.add_argument("--prefix", default="rq")
+    sp.add_argument("--method")
+    sp.add_argument("--sources", nargs="+")
+    sp.add_argument("--run", dest="run_pipeline", action="store_true", help="also execute pipeline for each RQ")
+    sp.add_argument("--calibration", type=int)
+    sp.add_argument("--batch", type=int, default=0)
+    sp.add_argument("--seed", type=int, default=1)
+    sp.add_argument("--model", default="opus")
+    sp.add_argument("-o", "--output")
+    sp.add_argument("--paper-terms", action="store_true")
+    sp.add_argument("--level-names")
+    sp = add("compare-runs", cmd_compare_runs, help="side-by-side HTML/JSON comparison across 2+ runs")
+    sp.add_argument("runs", nargs="+")
+    sp.add_argument("-o", "--output")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--paper-terms", action="store_true")
+    sp.add_argument("--level-names")
+    sp = add("probe", cmd_probe, help="run recall & brief-only prior probes before analysis")
+    sp.add_argument("--citation", required=True, help="e.g. 'Kumar et al. 2021'")
+    sp.add_argument("--run")
+    sp.add_argument("--model", default="opus")
+    sp.add_argument("--dry-run", action="store_true", help="write prompt templates without calling Claude")
+    sp = add("evaluate", cmd_evaluate, help="score a run against a published paper Appendix (e.g. Appendix B.5)")
+    sp.add_argument("run")
+    sp.add_argument("--gold", required=True, help="YAML/JSON file with reference quote -> code -> category -> theme")
+    sp.add_argument("--judge", choices=["lexical", "claude"], default="lexical")
+    sp.add_argument("-o", "--output")
+    sp.add_argument("--json", action="store_true")
+    sp = add("serve", cmd_serve, help="start web review screen for researchers (buttons instead of CLI)")
+    sp.add_argument("run")
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=8765)
+    sp.add_argument("--actor", help="human:NAME")
     sp = add("site", cmd_site, help="one-file website of a run: structure, steps, interviews, instructions, log")
     sp.add_argument("run")
     sp.add_argument("-o", "--output")
     sp.add_argument("--keep-names", action="store_true", help="do not black out interviewee names")
+    sp.add_argument("--paper-terms", action="store_true", help="rename levels to codes / categories / themes")
+    sp.add_argument("--level-names", help="custom level names (e.g. code,category,theme)")
     sp = add("query", cmd_query, help="read-only TypeQL")
     sp.add_argument("run")
     sp.add_argument("typeql")

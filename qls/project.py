@@ -39,7 +39,7 @@ name = "{name}"
 database_prefix = "{prefix}"
 
 [transcripts]
-interviewer_labels = ["I", "Q", "H", "Interviewer", "Haastattelija", "Moderator"]
+interviewer_labels = ["I", "Q", "H", "Me", "Interviewer", "Haastattelija", "Moderator"]
 max_segment_chars = 2000
 """
 
@@ -121,7 +121,12 @@ class Project:
     # -- ingestion --------------------------------------------------------------
 
     def ingest(self, path: str | Path, source_id: str | None = None, participant: str | None = None,
-               interviewer: list[str] | None = None, title: str | None = None) -> dict:
+               interviewer: list[str] | None = None, title: str | None = None,
+               source_type: str = "interview", anonymize: bool = False,
+               anon_replacements: dict[str, str] | None = None,
+               anon_hospitals: list[str] | None = None) -> dict:
+        from .anonymize import Anonymizer, save_map
+
         path = Path(path)
         if not path.exists():
             raise QlsError(f"File not found: {path}")
@@ -134,19 +139,25 @@ class Project:
             text, parser = read_text(path)
             cache.write_text(text, encoding="utf-8")
             meta_f.write_text(json.dumps({"source_sha256": sha256_bytes(raw), "parser": parser}))
+        anon_used: dict[str, str] = {}
+        if anonymize:
+            text, anon_used = Anonymizer(replacements=anon_replacements, hospitals=anon_hospitals).anonymize(text)
+            save_map(self.root, sid, anon_used)
         labels = list(self.cfg("transcripts", "interviewer_labels", [])) + list(interviewer or [])
-        doc = build_document(sid, text, labels, int(self.cfg("transcripts", "max_segment_chars", 2000)))
+        doc = build_document(sid, text, labels, int(self.cfg("transcripts", "max_segment_chars", 2000)),
+                             source_type=source_type)
         if not doc["segments"]:
-            raise QlsError(f"{path.name}: no informant text found; check speaker labels (--interviewer).")
+            raise QlsError(f"{path.name}: no quotable text found; check speaker labels (--interviewer) or --type.")
         canonical, units = canonical_text(doc)
         dest = self.root / "sources" / path.name
         if dest.resolve() != path.resolve():
             shutil.copy2(path, dest)
         meta = {"participant": participant or sid, "file": f"sources/{path.name}", "file_sha256": sha256_bytes(raw),
-                "parser": parser, "speakers": doc["speakers"]}
+                "parser": parser, "speakers": doc["speakers"], "source_type": source_type,
+                "anonymized": anonymize, "redactions": len(anon_used)}
         version = self.ledger.add_source(sid, canonical, units, title or path.stem, meta)
         return {"id": sid, "version": version, "turns": len(doc["turns"]), "segments": len(doc["segments"]),
-                "speakers": doc["speakers"], "parser": parser}
+                "speakers": doc["speakers"], "source_type": source_type, "redactions": len(anon_used), "parser": parser}
 
     # -- runs -------------------------------------------------------------------
 
@@ -274,7 +285,8 @@ def canonical_text(doc: dict) -> tuple[str, list[dict]]:
         if i < 0:
             raise QlsError(f"segment {s['id']} is not a slice of its turn")
         cursor[s["turn"]] = i + len(s["text"])
-        units.append({"id": s["id"], "kind": "segment", "role": "informant", "speaker": s["speaker"], "turn": s["turn"],
+        units.append({"id": s["id"], "kind": "segment", "role": s.get("role", "informant"),
+                      "source_type": s.get("source_type", "interview"), "speaker": s["speaker"], "turn": s["turn"],
                       "start": base + i, "end": base + i + len(s["text"]), "question": s.get("question"),
                       "question_turn": s.get("question_turn"), "question_gap": s.get("question_gap", 0),
                       "section": s.get("section")})

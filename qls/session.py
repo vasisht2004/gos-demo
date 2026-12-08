@@ -196,7 +196,9 @@ class Session:
         src = self._source(r["sid"])
         unit = next((u for u in src["units"] if u["id"] == r["u"]), {})
         return {"id": qid, "source": r["sid"], "unit": r["u"], "start": r["a"], "end": r["b"],
-                "text": src["text"][r["a"]:r["b"]], "question": unit.get("question")}
+                "text": src["text"][r["a"]:r["b"]], "question": unit.get("question"),
+                "source_type": src["meta"].get("source_type", unit.get("source_type", "interview")),
+                "role": unit.get("role", "informant")}
 
     # ------------------------------------------------------------------ quotes
 
@@ -230,13 +232,13 @@ class Session:
                         break
             if best is None:
                 said_by_interviewer = any(locate(text, src["text"][u["start"]:u["end"]], QUOTE_THRESHOLD)
-                                          for u in src["units"] if u["kind"] == "turn" and u["role"] != "informant")
+                                          for u in src["units"] if u["kind"] == "turn" and u["role"] not in ("informant", "observation"))
                 short = text if len(text) <= 90 else text[:87] + "..."
                 if said_by_interviewer:
                     raise Refusal(f'"{short}" is the interviewer\'s, not the informant\'s. Nothing was saved.',
-                                  "Only informants are quotable; quote their answer instead.")
+                                  "Only informants (or observation notes) are quotable; quote their answer instead.")
                 raise Refusal(f'Quote not found in {sid}: "{short}". Nothing was saved.',
-                              f"Copy the informant's exact words from the interview (read_source(\"{sid}\") shows it again). "
+                              f"Copy the exact words from {sid} (read_source(\"{sid}\") shows it again). "
                               "Do not paraphrase or join sentences from different answers.")
             unit, sp = best
             a, b = unit["start"] + sp.start, unit["start"] + sp.end
@@ -253,7 +255,9 @@ class Session:
             queries.append(f"match $s isa source, has id {lit(sid)}; insert $q isa quote, has id {lit(qid)}, "
                            f"has start-offset {a}, has end-offset {b}, has unit {lit(unit['id'])}; quoting (source: $s, quote: $q);")
             info = {"id": qid}
-        info.update(source=sid, unit=unit["id"], text=src["text"][a:b], match=match)
+        info.update(source=sid, unit=unit["id"], text=src["text"][a:b], match=match,
+                    source_type=src["meta"].get("source_type", unit.get("source_type", "interview")),
+                    role=unit.get("role", "informant"))
         made[key] = info
         return info
 
@@ -310,16 +314,18 @@ class Session:
         out = []
         for sid, v in self.run["config"]["sources"].items():
             s = self.L.source(sid, v)
-            out.append({"id": sid, "title": s["title"], "segments": len(self._segments(s)), "chars": len(s["text"]),
+            out.append({"id": sid, "title": s["title"], "source_type": s["meta"].get("source_type", "interview"),
+                        "segments": len(self._segments(s)), "chars": len(s["text"]),
                         "read_by": sorted(readers.get(sid, [])), "codes": len(codes.get(sid, ()))})
         return out
 
     def read_source(self, source: str, from_segment: int | None = None, to_segment: int | None = None) -> str:
-        """The transcript, with informant answers marked [segment id]. Optionally a range of segment numbers."""
+        """The transcript (or observation notes), with quotable segments marked [segment id]."""
         try:
             src = self._source(source.split(":")[0])
         except Refusal as r:
             return r.payload["error"]
+        stype = src["meta"].get("source_type", "interview")
         ranged = from_segment is not None or to_segment is not None
         by_turn: dict[str, list] = {}
         for u in self._segments(src):
@@ -339,8 +345,10 @@ class Session:
                     continue
                 lines += pending
                 pending = []
-                lines.append(f"[{u['id']}] {u['speaker']}: {src['text'][u['start']:u['end']]}")
-        return f"# {src['id']}: {src['title']}\n\n" + "\n\n".join(lines)
+                tag = " [Observation]" if u.get("role") == "observation" or stype == "observation" else ""
+                lines.append(f"[{u['id']}]{tag} {u['speaker']}: {src['text'][u['start']:u['end']]}")
+        kind_hdr = " (observation notes — researcher commentary, not participant speech)" if stype == "observation" else ""
+        return f"# {src['id']}: {src['title']}{kind_hdr}\n\n" + "\n\n".join(lines)
 
     def begin(self, source: str) -> dict:
         """Start work on one interview: returns the intent, the codebook, the interview and your notes on it.
@@ -455,8 +463,10 @@ class Session:
         for r in self._rows(f"match $c isa {self.m.code_type}, has id {lit(cid)}; $e isa evidence (claim: $c, quote: $q); $q has id $qid; "
                             f"$e has reason $why; select $qid, $why;"):
             info = self._quote_info(r["qid"])
-            out.append({"quote": r["qid"], "source": info.get("source"), "text": info.get("text"), "reason": r["why"],
-                        "question": info.get("question")})
+            out.append({"quote": r["qid"], "source": info.get("source"), "unit": info.get("unit"),
+                        "start": info.get("start"), "end": info.get("end"), "text": info.get("text"),
+                        "reason": r["why"], "question": info.get("question"),
+                        "source_type": info.get("source_type", "interview")})
         return sorted(out, key=lambda x: _num(x["quote"]))
 
     def codebook(self, include_proposals: bool = True) -> dict:

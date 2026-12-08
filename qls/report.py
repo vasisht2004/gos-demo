@@ -12,6 +12,7 @@ from __future__ import annotations
 import html
 from collections import Counter
 
+from .labels import parse_level_names
 from .session import Session, _num
 
 DECISIONS = {"merge", "withdraw", "reject", "revise", "remove_from_group", "approve", "answer", "checkpoint", "resume"}
@@ -89,8 +90,10 @@ def what(e: dict) -> str:
     return ""
 
 
-def to_markdown(rep: dict) -> str:
+def to_markdown(rep: dict, paper_terms: bool = False, level_names: str | dict | None = None) -> str:
     L = rep["levels"]
+    lbls = parse_level_names(level_names, L, paper_terms=paper_terms)
+    lname = lambda x: lbls.get(x, (x, x + "s"))[0]
     it = rep["intent"]
     out = [f"# Run `{rep['run']}`", "",
            f"**Research question.** {it.get('research_question')}  ",
@@ -99,20 +102,21 @@ def to_markdown(rep: dict) -> str:
            + (f", forked from `{rep['parent']}` at #{rep['fork_at']}" if rep["parent"] else "") + ".  ",
            "Objects: " + ", ".join(f"{k} {v}" for k, v in rep["counts"].items()) + ".  ",
            "Actors: " + ", ".join(f"`{k}` {v}" for k, v in rep["actors"].items()) + ".", "",
-           "## Data structure", "", "| " + " | ".join(x.capitalize() for x in L) + " |", "|" + "---|" * len(L)]
+           "## Data structure", "", "| " + " | ".join(lname(x).capitalize() for x in L) + " |", "|" + "---|" * len(L)]
     for top in rep["tree"]:
         out += ["| " + " | ".join(_c(c) for c in reversed(row)) + " |" for row in _rows(top, len(L))]
     for lvl, ns in rep["unplaced"].items():
         if ns:
-            out += ["", f"Not yet placed ({lvl}): " + ", ".join(f"{n['id']} {n['label']}" for n in ns)]
+            out += ["", f"Not yet placed ({lname(lvl)}): " + ", ".join(f"{n['id']} {n['label']}" for n in ns)]
     for top in rep["tree"]:
         for a in top.get("answers") or []:
             out.append(f"\n{top['id']} answers the question: {a}")
-    out += ["", "## Claims and evidence", "", f"| {L[0].capitalize()} | Quote | Source | Why this quote | Words |", "|---|---|---|---|---|"]
+    out += ["", "## Claims and evidence", "", f"| {lname(L[0]).capitalize()} | Quote | Source | Why this quote | Words |", "|---|---|---|---|---|"]
     leaves = [x for t in rep["tree"] for x in _leaves(t)] + [x for ns in rep["unplaced"].values() for n in ns for x in _leaves(n)]
     for c in leaves:
         for q in c["quotes"]:
-            out.append(f"| {c['id']} {_c(c['label'])} | {q['quote']} | {q['source']} | {_c(q['reason'])} | “{_c(q['text'])}” |")
+            src_tag = f"{q['source']} [observation]" if q.get("source_type") == "observation" else q["source"]
+            out.append(f"| {c['id']} {_c(c['label'])} | {q['quote']} | {src_tag} | {_c(q['reason'])} | “{_c(q['text'])}” |")
     out += ["", "## Codebook", ""] + [f"- **{e['id']} {e['label']}** ({e['status']}{', v' + str(e['version']) if e.get('version') else ''}): "
                                       f"{_c(e['definition'])}" + (f" Use when: {_c(e['use_when'])}." if e.get("use_when") else "")
                                       + (f" Not when: {_c(e['not_when'])}." if e.get("not_when") else "") for e in rep["codebook"]]
@@ -138,8 +142,10 @@ details summary{cursor:pointer}blockquote{margin:4px 0 4px 8px;padding-left:8px;
 """
 
 
-def to_html(rep: dict) -> str:
+def to_html(rep: dict, paper_terms: bool = False, level_names: str | dict | None = None) -> str:
     e = html.escape
+    lbls = parse_level_names(level_names, rep["levels"], paper_terms=paper_terms)
+    lname = lambda x: lbls.get(x, (x, x + "s"))[0]
 
     def box(n, cls):
         d = f"<div class=mut>{e(n.get('description') or '')}</div>" if n.get("description") else ""
@@ -147,8 +153,12 @@ def to_html(rep: dict) -> str:
         return f"<div class='box {cls}'><b>{e(n['id'])}</b> {e(n['label'] or '')}{d}{ans}</div>"
 
     def leaf(n):
-        qs = "".join(f"<blockquote>“{e(q['text'] or '')}”<br><span class=mut>{e(q['quote'])} · {e(q['source'] or '')} · {e(q['reason'] or '')}</span></blockquote>"
-                     for q in n["quotes"])
+        qs = "".join(
+            f"<blockquote>“{e(q['text'] or '')}”<br><span class=mut>{e(q['quote'])} · {e(q['source'] or '')}"
+            + (" [Observation]" if q.get("source_type") == "observation" else "")
+            + f" · {e(q['reason'] or '')}</span></blockquote>"
+            for q in n["quotes"]
+        )
         return f"<details class='box l2'><summary><b>{e(n['id'])}</b> {e(n['label'] or '')}</summary>{qs}</details>"
 
     def mid(n):
@@ -159,16 +169,17 @@ def to_html(rep: dict) -> str:
         for d in rep["tree"]:
             rows.append(f"<div class=row><div class=sub>{''.join(mid(t) for t in d['children'])}</div>{box(d, 'l0')}</div>")
         for t in rep["unplaced"].get(rep["levels"][1], []):
-            rows.append(f"<div class=row><div class=sub>{mid(t)}</div><div class='box mut'>(no {e(rep['levels'][2])} yet)</div></div>")
+            rows.append(f"<div class=row><div class=sub>{mid(t)}</div><div class='box mut'>(no {e(lname(rep['levels'][2]))} yet)</div></div>")
     it = rep["intent"]
     body = [f"<h1>Run {e(rep['run'])}</h1>",
             f"<p><b>Research question.</b> {e(it.get('research_question') or '')}<br><b>Method.</b> {e(rep['method'])}</p>",
             f"<p class=mut>Status <b>{e(rep['status'])}</b>, {rep['events']} events, state <code>{e(rep['state_hash'][:19])}…</code></p>"]
     if rows:
-        body.append(f"<h2>Data structure</h2><p class=mut>{e(' · '.join(rep['levels']))}, left to right; open a {e(rep['levels'][0])} to see its quotes.</p><div class=ds>{''.join(rows)}</div>")
+        disp_levels = [lname(x) for x in rep["levels"]]
+        body.append(f"<h2>Data structure</h2><p class=mut>{e(' · '.join(disp_levels))}, left to right; open a {e(disp_levels[0])} to see its quotes.</p><div class=ds>{''.join(rows)}</div>")
     unpl = rep["unplaced"].get(rep["levels"][0], [])
     if unpl:
-        body.append(f"<p class=mut>Not yet in a {e(rep['levels'][1] if len(rep['levels']) > 1 else 'group')}: {e(', '.join(n['id'] + ' ' + (n['label'] or '') for n in unpl))}</p>")
+        body.append(f"<p class=mut>Not yet in a {e(lname(rep['levels'][1]) if len(rep['levels']) > 1 else 'group')}: {e(', '.join(n['id'] + ' ' + (n['label'] or '') for n in unpl))}</p>")
     body.append("<h2>Codebook</h2><ul>" + "".join(f"<li><b>{e(c['id'])} {e(c['label'])}</b> <span class=mut>{e(c['status'])}</span><br>{e(c['definition'] or '')}</li>" for c in rep["codebook"]) + "</ul>")
     body.append("<h2>Memos</h2><ul>" + "".join(f"<li><b>{e(x['id'])}</b> <span class=mut>{e(x['kind'])} · {e(str(x['level']))} · {e(str(x['by']))} · {e(', '.join(x['about']))}</span><br>{e(x['text'])}</li>" for x in rep["memos"]) + "</ul>")
     body.append("<h2>Decisions</h2><table><tr><th>#</th><th>Actor</th><th>Action</th><th>What</th><th>Reason</th></tr>"

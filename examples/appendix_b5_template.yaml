@@ -1,0 +1,12 @@
+# Template for entering published Appendix B.5 (e.g. Kumar et al. 2021)
+# Use with: qls evaluate RUN --gold examples/appendix_b5_template.yaml -o reports/eval.html
+citation: "Kumar et al. (2021) — Appendix B.5"
+themes:
+  - label: "Example Aggregate Theme"
+    categories:
+      - label: "Example 2nd-Order Category"
+        codes:
+          - label: "Example 1st-Order Code"
+            quotes:
+              - source: P01
+                text: "Paste exact illustrative quote from Appendix B.5 here."

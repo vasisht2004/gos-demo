@@ -19,7 +19,9 @@ from pathlib import Path
 from .util import QlsError, now, sha256_bytes
 
 TEXT_SUFFIXES = {".txt", ".md", ".markdown", ".srt", ".vtt"}
+SOURCE_TYPES = ("interview", "observation")
 INTERVIEWER_HINT = re.compile(r"interview|haastattel|moderator|researcher|tutkija|fasilit", re.I)
+_EXACT_INTERVIEWER = re.compile(r"^me$", re.I)
 
 _TS = r"\[?\(?\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?\)?\]?"
 _TIMESTAMP_PREFIX = re.compile(rf"^\s*{_TS}\s*(?:-->\s*{_TS})?\s*")
@@ -208,7 +210,10 @@ def assign_roles(turns: list[tuple[str | None, str]], interviewer_labels: list[s
     if not labels:
         return {}
     wanted = {x.lower() for x in interviewer_labels}
-    roles = {s: ("interviewer" if s.lower() in wanted or INTERVIEWER_HINT.search(s) else "informant") for s in set(labels)}
+    roles = {
+        s: ("interviewer" if s.lower() in wanted or INTERVIEWER_HINT.search(s) or _EXACT_INTERVIEWER.match(s) else "informant")
+        for s in set(labels)
+    }
     if "interviewer" not in roles.values() and len(roles) >= 2:
         names = list(roles)
         # 1. explicit: "... I am interviewing Lindqvist" / "interview with Lindqvist"
@@ -257,8 +262,37 @@ def _split_long(text: str, max_chars: int) -> list[str]:
     return [c for c in chunks if c]
 
 
-def build_document(doc_id: str, text: str, interviewer_labels: list[str], max_segment_chars: int) -> dict:
+def build_document(doc_id: str, text: str, interviewer_labels: list[str], max_segment_chars: int,
+                   source_type: str = "interview") -> dict:
+    if source_type not in SOURCE_TYPES:
+        raise QlsError(f"Unknown source_type {source_type!r}; expected one of {', '.join(SOURCE_TYPES)}.")
     turns_raw = parse_turns(text)
+    if source_type == "observation":
+        turns, segments = [], []
+        section = None
+        for i, (spk, body) in enumerate(turns_raw, start=1):
+            tid = f"{doc_id}:t{i:03d}"
+            if spk == SECTION:
+                section = body
+                turns.append({"id": tid, "speaker": "section", "role": "meta", "text": body})
+                continue
+            speaker = spk or "Observation"
+            turns.append({"id": tid, "speaker": speaker, "role": "observation", "text": body})
+            for chunk in _split_long(body, max_segment_chars):
+                segments.append({
+                    "id": f"{doc_id}:s{len(segments) + 1:03d}",
+                    "turn": tid,
+                    "role": "observation",
+                    "source_type": "observation",
+                    "speaker": speaker,
+                    "text": chunk,
+                    "question": None,
+                    "question_turn": None,
+                    "question_gap": 0,
+                    "section": section,
+                })
+        return {"speakers": {}, "source_type": "observation", "turns": turns, "segments": segments}
+
     roles = assign_roles(turns_raw, interviewer_labels)
     turns, segments = [], []
     last_q, section, gap = None, None, 0
@@ -280,6 +314,8 @@ def build_document(doc_id: str, text: str, interviewer_labels: list[str], max_se
             segments.append({
                 "id": f"{doc_id}:s{len(segments) + 1:03d}",
                 "turn": tid,
+                "role": "informant",
+                "source_type": "interview",
                 "speaker": spk or "informant",
                 "text": chunk,
                 "question": last_q["text"] if last_q else None,
@@ -289,7 +325,7 @@ def build_document(doc_id: str, text: str, interviewer_labels: list[str], max_se
                 "section": section,
             })
             gap += 1
-    return {"speakers": roles, "turns": turns, "segments": segments}
+    return {"speakers": roles, "source_type": "interview", "turns": turns, "segments": segments}
 
 
 def safe_id(stem: str) -> str:
